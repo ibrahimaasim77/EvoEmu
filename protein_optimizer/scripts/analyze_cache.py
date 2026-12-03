@@ -101,9 +101,15 @@ def hist_plot(ax, x, y, m1, m2, lim, title, vmax=None, cbar=True, fig=None):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", default="/workspace/results/adk")
+    ap.add_argument("--ca-min", type=float, default=3.3, help="lower CA-CA limit in A (2.8 admits the cis-proline F86-P87 bond)")
+    ap.add_argument("--ca-max", type=float, default=4.3)
+    ap.add_argument("--core-max", type=float, default=5.0)
+    ap.add_argument("--n500", action="store_true", help="use the 500-frame cache file for every sequence (equal n)")
+    ap.add_argument("--lim", type=float, default=0, help="cap the plot axes at this many A (outliers are not drawn)")
+    ap.add_argument("--tag", default="analysis", help="output folder / zip name under --run")
     args = ap.parse_args()
     run = Path(args.run)
-    out = run / "analysis"
+    out = run / args.tag
     for sub in ("hist2d", "topology", "xtc", "frames"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     import matplotlib
@@ -111,6 +117,7 @@ def main() -> int:
     import matplotlib.pyplot as plt
 
     cfg = ADKPipelineConfig()
+    cfg.ca_ca_min, cfg.ca_ca_max, cfg.core_rmsd_max = args.ca_min, args.ca_max, args.core_max
     seq1, ref1 = parse_ca(run / "state1_4AKE_A.pdb")
     seq2, ref2 = parse_ca(run / "state2_1AKE_A.pdb")
     assert seq1 == seq2 and len(ref1) == len(ref2), "state structures differ"
@@ -121,6 +128,7 @@ def main() -> int:
 
     wt = json.load(open(run / "wt_result.json"))
     rows = list(csv.DictReader(open(run / "ranked.csv")))
+    wt_counts = (wt["n_state1"], wt["n_state2"])
     variants = [("WT", wt["sequence"], bool(wt.get("resampled")))]
     variants += [(r["mutations"], r["sequence"], r["resampled"] == "True") for r in rows]
     key_names = ["WT"] + [r["mutations"] for r in rows[:3]] + [r["mutations"] for r in rows[-3:]]
@@ -136,7 +144,7 @@ def main() -> int:
     P(f"filter: every CA-CA in [{cfg.ca_ca_min}, {cfg.ca_ca_max}] A and core RMSD <= {cfg.core_rmsd_max} A")
     P(f"reference separation (mobile RMSD, core-aligned): state1->state2 {m1[1]:.2f} A, state2->state1 {m2[0]:.2f} A\n")
     for name, seq, resampled in variants:
-        n = 1000 if resampled else 500
+        n = 500 if args.n500 else (1000 if resampled else 500)
         try:
             fr = load_frames(cache, seq, n)
         except FileNotFoundError as exc:
@@ -172,10 +180,30 @@ def main() -> int:
             sens.append(f"[{lo}-{hi}A, core<={cl:g}A]: {100 * ok.mean():.0f}%")
         P("    pass rate if limits were loosened: " + " | ".join(sens))
         P("")
+    # ---------------- recount table (all variants) ----------------
+    old = {r["mutations"]: r for r in rows}
+    with open(out / "recount.csv", "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sequence", "n_frames", "n_pass", "n_open", "n_closed", "llr", "dg_kcal", "old_n_open", "old_n_closed", "old_llr"])
+        for name, r in results.items():
+            ok = r["passed"]; n1 = int((r["state"][ok] == 1).sum()); n2 = int((r["state"][ok] == 2).sum())
+            llr = float(np.log(n1 / n2)) if n1 and n2 else float("nan")
+            o = old.get(name)
+            w.writerow([name, r["n"], int(ok.sum()), n1, n2, f"{llr:.4f}", f"{0.001987204 * 300 * llr:.4f}",
+                        o["n_open"] if o else wt_counts[0], o["n_closed"] if o else wt_counts[1], o["llr"] if o else wt["llr"]])
+    # is the old floor biased? state composition of frames with vs without the dominant failing bond in range
+    if "WT" in results:
+        r = results["WT"]; d = r["d"]; i = int(np.argmax(((d < 3.3) | (d > 4.3)).mean(0)))
+        inr = (d[:, i] >= 3.3) & (d[:, i] <= 4.3)
+        P(f"bias check (WT): bond {seq1[i]}{i + 1}-{seq1[i + 1]}{i + 2}: in range {int(inr.sum())} frames, "
+          f"{100 * (r['state'][inr] == 1).mean():.1f}% open | out of range {int((~inr).sum())} frames, {100 * (r['state'][~inr] == 1).mean():.1f}% open")
+        P(f"    mobile-region RMSD of kept vs dropped frames is in frames/*.csv")
     # ---------------- plots ----------------
     allx = np.concatenate([results[k]["x"][results[k]["passed"]] for k in results if results[k]["passed"].any()] + [np.array([m2[0]])])
     ally = np.concatenate([results[k]["y"][results[k]["passed"]] for k in results if results[k]["passed"].any()] + [np.array([m1[1]])])
     lim = float(np.ceil(max(allx.max(), ally.max()) + 1))
+    if args.lim:
+        lim = min(lim, args.lim)
     vmax = 1
     for k, r in results.items():
         ok = r["passed"]
@@ -190,7 +218,7 @@ def main() -> int:
                   vmax=vmax, fig=fig)
         fig.tight_layout(); fig.savefig(out / "hist2d" / f"{name}_pass.png", dpi=200); plt.close(fig)
         if name in key_names:
-            lim_all = float(np.ceil(max(r["x"].max(), r["y"].max(), m1[1], m2[0]) + 1))
+            lim_all = float(np.ceil(max(r["x"].max(), r["y"].max(), m1[1], m2[0]) + 1)); lim_all = min(lim_all, args.lim) if args.lim else lim_all
             fig, ax = plt.subplots(figsize=(4.6, 4.2))
             hist_plot(ax, r["x"], r["y"], m1, m2, lim_all, f"{name}: ALL {r['n']} frames (before filter)", fig=fig)
             fig.tight_layout(); fig.savefig(out / "hist2d" / f"{name}_all.png", dpi=200); plt.close(fig)
@@ -233,7 +261,7 @@ def main() -> int:
     text = "\n".join(lines)
     (out / "diagnostics.txt").write_text(text)
     print(text)
-    zp = run / "analysis.zip"
+    zp = run / f"{args.tag}.zip"
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(out.rglob("*")):
             if f.is_file():
